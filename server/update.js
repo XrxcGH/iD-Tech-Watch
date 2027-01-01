@@ -151,10 +151,14 @@ async function download(fetchFn, url) {
 }
 
 function createUpdater({ root, dataDir, configPath, isEnabled, isIdle, restart, onChange = () => {}, publicKey = PUBLIC_KEY, fetchFn = (...a) => fetch(...a) }) {
-  const current = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
+  let current = "0.0.0"; // a damaged folder must not stop the hub from starting
+  try {
+    current = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
+  } catch (_) {}
   const failedFile = path.join(dataDir, "update-failed.txt"); // a version that was rolled back
   let pending = null;
   let running = null;
+  let installed = false; // for good: this process must never install twice
   let text = publicKey ? "Not checked yet." : "Updates are not set up: this hub has no public key.";
 
   function say(s) {
@@ -214,7 +218,7 @@ function createUpdater({ root, dataDir, configPath, isEnabled, isIdle, restart, 
   }
 
   function tryInstall() {
-    if (!pending || !isEnabled() || !isIdle()) return false;
+    if (installed || !pending || !isEnabled() || !isIdle()) return false;
     const release = pending;
     pending = null;
     let update;
@@ -225,13 +229,14 @@ function createUpdater({ root, dataDir, configPath, isEnabled, isIdle, restart, 
       say(`Update failed: ${err.message}.`);
       return false;
     }
+    installed = true;
     console.log(`[hub] installed ${release.version}, restarting`);
     restart(update);
     return true;
   }
 
   function check() {
-    if (!publicKey) return Promise.resolve();
+    if (!publicKey || installed) return Promise.resolve();
     running ||= doCheck()
       .then(tryInstall)
       .finally(() => (running = null));
@@ -274,19 +279,26 @@ async function supervise({ script, update, dataDir, readyMs = 30000, settleMs = 
     const isReady = new Promise((resolve) => (ready = resolve));
     child.on("message", (m) => {
       if (m && m.type === "ready") ready(true);
-      else if (m && m.type === "update") next = m.update;
+      else if (m && m.type === "update") {
+        next = m.update;
+        child.kill(); // it waits for this, so the message can't arrive after its exit
+      }
     });
     if (update) {
       const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms, false).unref());
       const ok =
         (await Promise.race([isReady, exited.then(() => false), wait(readyMs)])) &&
         (await Promise.race([exited.then(() => false), wait(settleMs).then(() => true)]));
-      if (!ok) {
+      if (!ok && !next) {
         child.kill();
         await exited;
         console.error(`[hub] version ${update.version} did not start, rolling back`);
-        fs.writeFileSync(path.join(dataDir, "update-failed.txt"), update.version);
         rollback(update);
+        try {
+          fs.writeFileSync(path.join(dataDir, "update-failed.txt"), update.version);
+        } catch (err) {
+          console.error(`[hub] could not note the failed version: ${err.message}`);
+        }
         update = null;
         continue;
       }

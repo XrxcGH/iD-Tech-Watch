@@ -1,7 +1,7 @@
 // Self-update tests. Every key here is made on the spot and thrown away.
 "use strict";
 
-const { test } = require("node:test");
+const { test, after } = require("node:test");
 const assert = require("assert");
 const crypto = require("crypto");
 const fs = require("fs");
@@ -15,7 +15,9 @@ const REPO_ROOT = path.join(__dirname, "..");
 const { publicKey: pub, privateKey } = crypto.generateKeyPairSync("ed25519");
 const publicKey = pub.export({ type: "spki", format: "der" }).toString("base64");
 const sign = (data, key = privateKey) => crypto.sign(null, data, key);
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "idt-update-"));
+const made = [];
+const tmp = () => made[made.push(fs.mkdtempSync(path.join(os.tmpdir(), "idt-update-"))) - 1];
+after(() => made.forEach((dir) => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20 })));
 
 function makeZip(files) {
   const locals = [];
@@ -205,6 +207,88 @@ test("rollback when the new version does not start", async () => {
     await r.updater.check(); // the failed version is not tried again
     assert.strictEqual(r.restarts.length, 1);
   }
+});
+
+test("a check that finishes after the install does not install again", async () => {
+  const root = hub();
+  const zip = makeZip(release("1.1.0"));
+  const restarts = [];
+  let idle = false;
+  const updater = createUpdater({ root, dataDir: path.join(root, "data"), publicKey, fetchFn: github("1.1.0", zip, sign(zip)), isEnabled: () => true, isIdle: () => idle, restart: (u) => restarts.push(u) });
+  await updater.check(); // busy, so it waits
+  idle = true;
+  const running = updater.check(); // "check now", still downloading
+  updater.tryInstall(); // the idle timer
+  await running;
+  await updater.check();
+  updater.tryInstall();
+  assert.strictEqual(restarts.length, 1);
+});
+
+test("a hub without package.json still starts", () => {
+  const root = tmp();
+  const updater = createUpdater({ root, dataDir: path.join(root, "data"), publicKey, isEnabled: () => true, isIdle: () => true });
+  assert.strictEqual(updater.status().current, "0.0.0");
+});
+
+// Runs the real server.js with server/update.js stubbed, so a test can call its restart hand-off.
+function serverWithStub(stub) {
+  const dir = tmp();
+  const preload = path.join(dir, "stub.js");
+  fs.writeFileSync(
+    preload,
+    `const fs = require("fs");
+     const update = require(${JSON.stringify(path.join(REPO_ROOT, "server", "update.js"))});
+     const config = process.env.IDT_CONFIG_PATH;
+     update.supervise = () => new Promise(() => {});
+     update.createUpdater = ({ restart }) => ({ status: () => ({}), stop() {}, start() { ${stub} } });`
+  );
+  const env = { ...process.env, HOST: "127.0.0.1", PORT: "0", IDT_ADMIN_PASSWORD: "test-only", IDT_KEEP_AWAKE: "", IDT_SUPERVISED: "", IDT_CONFIG_PATH: path.join(dir, "config.json") };
+  return { args: ["--require", preload, path.join(REPO_ROOT, "server", "server.js")], env, config: env.IDT_CONFIG_PATH };
+}
+
+test("nothing writes the config after the hand-off", () => {
+  const hubRun = serverWithStub(`restart({}); fs.writeFileSync(config, "the new hub's"); restart({}); process.exit(0);`);
+  execFileSync(process.execPath, hubRun.args, { env: hubRun.env, stdio: "pipe", timeout: 20000 });
+  assert.strictEqual(fs.readFileSync(hubRun.config, "utf8"), "the new hub's");
+});
+
+test("a supervised hub waits for its supervisor after asking for a restart", async (t) => {
+  const hubRun = serverWithStub(`restart({ version: "2.0.0" });`);
+  const child = spawn(process.execPath, hubRun.args, { env: { ...hubRun.env, IDT_SUPERVISED: "1" }, stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  t.after(() => child.kill());
+  await new Promise((resolve) => child.on("message", (m) => m.type === "update" && resolve()));
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  assert.strictEqual(child.exitCode, null);
+});
+
+test("the supervisor ends the child that asked for a restart", async () => {
+  const root = hub();
+  const script = path.join(root, "server", "server.js");
+  const update = { version: "2.0.0", root, backup: root, replaced: [], added: [], configPath: null };
+  fs.writeFileSync(
+    script,
+    `const fs = require("fs");
+     const at = (f) => require("path").join(__dirname, f);
+     if (!fs.existsSync(at("asked"))) {
+       fs.writeFileSync(at("asked"), "");
+       process.send({ type: "update", update: ${JSON.stringify(update)} });
+       setTimeout(() => { fs.writeFileSync(at("left-running"), ""); process.exit(3); }, 5000);
+     } else {
+       process.send({ type: "ready" });
+       setTimeout(() => process.exit(7), 1500);
+     }`
+  );
+  assert.strictEqual(await supervise({ script, dataDir: path.join(root, "data"), readyMs: 3000, settleMs: 500 }), 7);
+  assert.ok(!fs.existsSync(path.join(root, "server", "left-running")));
+});
+
+test("rollback happens even when the failed version cannot be noted", async () => {
+  const r = await run("1.1.0", makeZip(release("1.1.0", { "server/server.js": "process.exit(1);" })));
+  fs.mkdirSync(path.join(r.root, "data", "update-failed.txt")); // writing the note now throws
+  const code = await supervise({ script: path.join(r.root, "server", "server.js"), update: r.restarts[0], dataDir: path.join(r.root, "data"), readyMs: 3000, settleMs: 500 });
+  assert.strictEqual(code, 0);
+  assert.strictEqual(read(r.root, "server/server.js"), "// old\n");
 });
 
 // The real hub: "check now", hand over to the new version, roll a broken one back.

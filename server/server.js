@@ -203,6 +203,7 @@ function saveConfig() {
 function writeConfig() {
   clearTimeout(saveTimer);
   saveTimer = null;
+  if (handedOff) return;
   try {
     fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
@@ -1557,11 +1558,12 @@ const updater = createUpdater({
 function handOff(update) {
   writeConfig();
   handedOff = true;
-  if (SUPERVISED) return process.send({ type: "update", update }, () => process.exit(0));
   updater.stop();
   clearInterval(scheduleTimer);
   server.close();
   for (const socket of sockets) socket.destroy();
+  // the supervisor ends this process once it has the message
+  if (SUPERVISED) return process.send({ type: "update", update });
   supervise({ script: __filename, update, dataDir: path.dirname(CONFIG_PATH) }).then((code) => process.exit(code));
 }
 

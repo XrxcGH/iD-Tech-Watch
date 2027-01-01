@@ -40,9 +40,15 @@ key controls every hub and, through **Update all**, every student laptop.
 
 - A hub folder that is a git checkout shows the updated files as changed. Run
   `git checkout .` before the next `git pull`.
-- If a hub will not start after an update that was cut off (power loss), copy the
-  files in `data/update-backup` back over the folder. `config.backup` there is
-  the old `data/config.json`.
+- The hub rolls back by itself only if the new version stops within about 10
+  seconds of starting. A rollback also restores `data/config.json`, so changes
+  made in the dashboard during that time are lost.
+- If a new version crashes later, or an update was cut off (power loss), restore
+  by hand. Stop the hub, copy the folders and files in `data/update-backup`
+  (except `config.backup`) back over the hub folder, then start it. Copy
+  `config.backup` over `data/config.json` only if the settings are damaged,
+  since later changes would be lost. Turn automatic updates off until a higher
+  version is published, or the hub installs the same one again.
 - A version that was rolled back is skipped. Publish a higher version.
 - If the key is lost or stolen, make a new one, replace `PUBLIC_KEY` and update
   each hub by hand. A stolen key can sign releases that hubs accept, so also
