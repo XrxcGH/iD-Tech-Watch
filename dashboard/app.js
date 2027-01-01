@@ -321,6 +321,7 @@
         D.currentBuild = msg.currentBuild || "";
         D.clientZip = msg.clientZip || null;
         D.instructorCodeRequired = msg.instructorCodeRequired;
+        D.update = msg.update || null;
         if (!deepLinkDone) {
           deepLinkDone = true;
           applyDeepLink();
@@ -714,6 +715,7 @@
       sched: D.schedules,
       curBuild: D.currentBuild,
       code: D.instructorCodeRequired,
+      update: D.update,
     });
   }
   // True while the user is mid-interaction with a form control — re-rendering
@@ -2545,6 +2547,24 @@
         el("p", { class: "muted small" }, "Instructors sign in without a password. Access to each building is controlled by that building's 4-digit code (set per building in Organization).")
       )
     );
+
+    const up = D.update;
+    if (up) {
+      body.append(
+        el(
+          "div",
+          { class: "setting-block" },
+          el("h3", {}, "Hub updates"),
+          el("p", { class: "muted small" }, `Version ${up.current}. Automatic updates are ${up.enabled ? "on" : "off"}. ${up.text}`),
+          el(
+            "div",
+            { class: "setting-row" },
+            el("button", { class: "btn sm", onclick: () => org({ op: "setAutoUpdate", enabled: !up.enabled }) }, up.enabled ? "Turn automatic updates off" : "Turn automatic updates on"),
+            el("button", { class: "btn primary sm", onclick: () => send({ type: "checkUpdate" }) }, "Check now")
+          )
+        )
+      );
+    }
 
     return section("Settings", body);
   }

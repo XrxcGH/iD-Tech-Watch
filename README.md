@@ -378,6 +378,31 @@ hub, and pass `--token <same value>` to each agent.
 
 ---
 
+## Hub updates
+
+The hub updates itself from this repository's GitHub releases. It checks a couple
+of minutes after it starts and then once a day, over HTTPS, and ignores drafts
+and prereleases. Being offline is not an error.
+
+A release is installed only if its zip is signed with the owner's Ed25519 key,
+is newer than the running version, writes nothing outside the code folders and
+passes a syntax check. Installing waits until no dashboard is signed in and no
+computer is connected. The hub copies the old files to `data/update-backup`,
+swaps in the new ones and restarts itself. If the new version does not start, the
+old one is restored. `config.json`, passwords, device names and other data are
+left alone. Everyone signs in again after a restart.
+
+**Admin → Settings → Hub updates** shows the version, turns automatic updates off
+and has **Check now**.
+
+Student laptops do not update on their own. Use **Update** or **Update all** as
+before. Rebuild the install zip with `build-client.ps1` too.
+
+> ⚠️ **Updates are not set up yet.** Until the owner adds a public key, the hub
+> never downloads or installs anything. See [docs/hub-updates.md](docs/hub-updates.md).
+
+---
+
 ## Message protocol (WebSocket JSON)
 
 **Agent → Hub:** `register` (device_id, hostname, **name** (student/display name),
@@ -465,6 +490,7 @@ classes, class reorder, assignments, schedules, admin password) require the
 **admin** role. Command / schedule targets:
 `{scope}` ∈ `device | class | building | location | all`; a schedule carries a
 `targets[]` array so one event can hit several buildings/campuses at once.
+`checkUpdate` and the `setAutoUpdate` org mutation are admin-only too.
 
 ---
 
@@ -673,7 +699,8 @@ iD-Tech-Monitoring-App/
 ├── README.md
 ├── package.json
 ├── server/
-│   └── server.js       # hub: WebSocket router, auth, org model, persistence (0 deps)
+│   ├── server.js       # hub: WebSocket router, auth, org model, persistence (0 deps)
+│   └── update.js       # hub self-update from signed GitHub releases (0 deps)
 ├── agent/
 │   ├── agent.js        # student-laptop agent: monitor, block apps/sites, pause, keep-awake (0 deps)
 │   └── watch.js        # "iD Tech Watch" launcher/watchdog: two mutually-watching processes
@@ -686,7 +713,10 @@ iD-Tech-Monitoring-App/
 │   ├── run_server.ps1             # start the hub
 │   ├── run_agent.ps1             # run an agent (self-elevates + keep-awake)
 │   ├── install-agent-startup.ps1 # auto-start the agent at logon (Scheduled Task)
-│   └── build-client.ps1          # build dist/iD-Tech-Watch.zip (signed node.exe + scripts)
+│   ├── build-client.ps1          # build dist/iD-Tech-Watch.zip (signed node.exe + scripts)
+│   └── release.js                # sign and verify a hub release
+├── docs/hub-updates.md           # owner steps for signed releases
+├── test/update.test.js           # self-update tests (npm test)
 └── data/               # created at runtime: config.json (git-ignored)
 ```
 

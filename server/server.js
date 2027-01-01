@@ -29,6 +29,7 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const { spawn } = require("child_process");
+const { createUpdater, supervise } = require("./update");
 
 const HOST = process.env.HOST || "0.0.0.0";
 const PORT = parseInt(process.env.PORT || "8765", 10);
@@ -193,18 +194,21 @@ function loadConfig() {
 }
 
 let saveTimer = null;
+let handedOff = false; // an updated hub owns config.json now
 function saveConfig() {
   // debounce disk writes a touch to coalesce rapid edits
-  if (saveTimer) return;
-  saveTimer = setTimeout(() => {
-    saveTimer = null;
-    try {
-      fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
-      fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
-    } catch (err) {
-      console.error("[hub] failed to save config:", err.message);
-    }
-  }, 100);
+  if (saveTimer || handedOff) return;
+  saveTimer = setTimeout(writeConfig, 100);
+}
+function writeConfig() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  try {
+    fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
+  } catch (err) {
+    console.error("[hub] failed to save config:", err.message);
+  }
 }
 
 // ---- auth helpers --------------------------------------------------------
@@ -840,6 +844,7 @@ function stateMessage() {
     currentBuild: agentBuild(), // agent version the hub would push on "Update"
     clientZip: clientZipInfo(), // freshness of the downloadable install package
     instructorCodeRequired: false, // instructor sign-in is open; buildings use codes
+    update: updater.status(),
   };
 }
 
@@ -1039,6 +1044,9 @@ function applyOrgOp(op) {
       break;
     case "setAdminPassword":
       if (op.newPassword) setAdminPassword(op.newPassword);
+      break;
+    case "setAutoUpdate":
+      config.autoUpdate = !!op.enabled;
       break;
     default:
       return false;
@@ -1260,6 +1268,12 @@ function handleDashboard(ws) {
       }
       removeDeviceById(msg.deviceId);
       broadcastState();
+    } else if (msg.type === "checkUpdate") {
+      if (ws.role !== "admin") {
+        ws.sendJSON({ type: "error", detail: "admin required" });
+        return;
+      }
+      updater.check().then(broadcastState);
     } else if (msg.type === "updateAgent") {
       // push the hub's current agent/watch source to laptop(s) and restart them
       // on the new code (no per-laptop reinstall). Admin only; the dashboard never
@@ -1423,6 +1437,12 @@ const server = http.createServer(async (req, res) => {
  }
 });
 
+const sockets = new Set(); // every open connection, so a restart can drop them
+server.on("connection", (socket) => {
+  sockets.add(socket);
+  socket.on("close", () => sockets.delete(socket));
+});
+
 server.on("upgrade", (req, socket) => {
   const key = req.headers["sec-websocket-key"];
   if (!key) return socket.destroy();
@@ -1519,10 +1539,40 @@ function checkSchedules() {
   }
 }
 
+// ==========================================================================
+// Self-update (server/update.js)
+// ==========================================================================
+const SUPERVISED = !!process.env.IDT_SUPERVISED; // started by an updating hub
+const updater = createUpdater({
+  root: path.join(__dirname, ".."),
+  dataDir: path.dirname(CONFIG_PATH),
+  configPath: CONFIG_PATH,
+  isEnabled: () => config.autoUpdate !== false,
+  isIdle: () => !dashboards.size && !agentWs.size,
+  restart: handOff,
+  onChange: () => broadcastState(),
+});
+
+// The new files are in place: get out of their way.
+function handOff(update) {
+  writeConfig();
+  handedOff = true;
+  if (SUPERVISED) return process.send({ type: "update", update }, () => process.exit(0));
+  updater.stop();
+  clearInterval(scheduleTimer);
+  server.close();
+  for (const socket of sockets) socket.destroy();
+  supervise({ script: __filename, update, dataDir: path.dirname(CONFIG_PATH) }).then((code) => process.exit(code));
+}
+
 loadConfig();
-setInterval(checkSchedules, 5000);
-if (process.env.IDT_KEEP_AWAKE === "1") keepAwake();
+const scheduleTimer = setInterval(checkSchedules, 5000);
+// the supervising process keeps its own wake lock for as long as it runs
+if (process.env.IDT_KEEP_AWAKE === "1" && !SUPERVISED) keepAwake();
+if (SUPERVISED) process.on("disconnect", () => process.exit(0));
 server.listen(PORT, HOST, () => {
+  if (SUPERVISED) process.send({ type: "ready" });
+  updater.start();
   if (ENROLL_TOKEN) console.log("[hub] enrollment token required for agents");
   console.log(`[hub] locations: ${config.locations.map((l) => l.name).join(", ") || "(none)"}`);
   console.log("[hub] ready — open the console in a browser:");

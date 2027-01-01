@@ -9,7 +9,8 @@
   },
   "scripts": {
     "start": "node server/server.js",
-    "server": "node server/server.js"
+    "server": "node server/server.js",
+    "test": "node --test test/update.test.js"
   },
   "dependencies": {
     "ws": "^8.21.1"
