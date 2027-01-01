@@ -291,6 +291,49 @@ test("rollback happens even when the failed version cannot be noted", async () =
   assert.strictEqual(read(r.root, "server/server.js"), "// old\n");
 });
 
+test("the restarted hub is told which version failed, even when it cannot be noted", async () => {
+  const r = await run("1.1.0", makeZip(release("1.1.0", { "server/server.js": "process.exit(1);" })));
+  const data = path.join(r.root, "data");
+  fs.mkdirSync(path.join(data, "update-failed.txt"));
+  // the restored server records what it was told
+  fs.writeFileSync(path.join(data, "update-backup", "server", "server.js"), 'require("fs").writeFileSync(__dirname + "/told", String(process.env.IDT_FAILED_VERSION));');
+  await supervise({ script: path.join(r.root, "server", "server.js"), update: r.restarts[0], dataDir: data, readyMs: 3000, settleMs: 500 });
+  assert.strictEqual(read(r.root, "server/told"), "1.1.0");
+
+  process.env.IDT_FAILED_VERSION = "1.1.0";
+  try {
+    untouched(await run("1.1.0", makeZip(release("1.1.0"))));
+  } finally {
+    delete process.env.IDT_FAILED_VERSION;
+  }
+});
+
+test("rollback retries a locked file, then says how to restore it by hand", async (t) => {
+  const copy = fs.copyFileSync;
+  for (const locks of [2, Infinity]) {
+    const r = await run("1.1.0", makeZip(release("1.1.0", { "server/server.js": "process.exit(1);" })));
+    let left = locks;
+    t.mock.method(fs, "copyFileSync", (from, to) => {
+      if (to === path.join(r.root, "package.json") && left-- > 0) throw new Error("EBUSY: locked");
+      copy(from, to);
+    });
+    const log = [];
+    t.mock.method(console, "error", (line) => log.push(line));
+    const code = await supervise({ script: path.join(r.root, "server", "server.js"), update: r.restarts[0], dataDir: path.join(r.root, "data"), readyMs: 3000, settleMs: 500 });
+    t.mock.restoreAll();
+    assert.strictEqual(code, 0); // the restored server ran
+    assert.strictEqual(read(r.root, "server/server.js"), "// old\n");
+    const steps = log.join("\n");
+    if (locks === 2) {
+      assert.strictEqual(read(r.root, "package.json"), pkg("1.0.0"));
+      assert.doesNotMatch(steps, /by hand/);
+    } else {
+      assert.match(steps, /by hand/);
+      assert.ok(steps.includes(`copy "${path.join(r.root, "data", "update-backup", "package.json")}" to "${path.join(r.root, "package.json")}"`), steps);
+    }
+  }
+});
+
 // The real hub: "check now", hand over to the new version, roll a broken one back.
 test("real hub updates itself and rolls back a broken release", { timeout: 90000 }, async (t) => {
   if (typeof WebSocket === "undefined") return t.skip("needs Node 22");

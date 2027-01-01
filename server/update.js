@@ -100,11 +100,37 @@ function verifyRelease(zip, signature, publicKey, currentVersion) {
 
 const filePath = (root, name) => path.join(root, ...name.split("/"));
 
-// Put back what install() replaced. Safe to call after a partial install.
+// An antivirus scan can hold a file for a moment.
+function retry(action) {
+  for (let tries = 5; ; tries--) {
+    try {
+      return action();
+    } catch (err) {
+      if (tries === 1) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    }
+  }
+}
+
+// Put back what install() replaced. Safe to call after a partial install. It
+// never throws: one stuck file must not keep the rest, or the hub, down.
 function rollback(update) {
-  for (const name of update.replaced) fs.copyFileSync(filePath(update.backup, name), filePath(update.root, name));
-  for (const name of update.added) fs.rmSync(filePath(update.root, name), { force: true });
-  if (update.configPath) fs.copyFileSync(path.join(update.backup, "config.backup"), update.configPath);
+  const steps = [];
+  const attempt = (action, step) => {
+    try {
+      retry(action);
+    } catch (err) {
+      steps.push(`${step}  (${err.message})`);
+    }
+  };
+  const restore = (from, to) => attempt(() => fs.copyFileSync(from, to), `copy "${from}" to "${to}"`);
+  for (const name of update.replaced) restore(filePath(update.backup, name), filePath(update.root, name));
+  for (const name of update.added) {
+    const file = filePath(update.root, name);
+    attempt(() => fs.rmSync(file, { force: true }), `delete "${file}"`);
+  }
+  if (update.configPath) restore(path.join(update.backup, "config.backup"), update.configPath);
+  if (steps.length) console.error(`[hub] rollback is incomplete. Stop the hub, do these by hand, then start it:\n  ${steps.join("\n  ")}`);
 }
 
 // shortcut: a power cut in the middle of the write loop can leave mixed files;
@@ -150,7 +176,7 @@ async function download(fetchFn, url) {
   return data;
 }
 
-function createUpdater({ root, dataDir, configPath, isEnabled, isIdle, restart, onChange = () => {}, publicKey = PUBLIC_KEY, fetchFn = (...a) => fetch(...a) }) {
+function createUpdater({ root, dataDir, configPath, isEnabled, isIdle, restart, onChange = () => {}, publicKey = PUBLIC_KEY, failedVersion = process.env.IDT_FAILED_VERSION, fetchFn = (...a) => fetch(...a) }) {
   let current = "0.0.0"; // a damaged folder must not stop the hub from starting
   try {
     current = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
@@ -189,7 +215,7 @@ function createUpdater({ root, dataDir, configPath, isEnabled, isIdle, restart, 
       try {
         failed = fs.readFileSync(failedFile, "utf8").trim();
       } catch (_) {}
-      if (failed === version) {
+      if (failed === version || failedVersion === version) {
         pending = null;
         return say(`Version ${version} did not start and was rolled back. Waiting for a newer release.`);
       }
@@ -263,6 +289,7 @@ function createUpdater({ root, dataDir, configPath, isEnabled, isIdle, restart, 
 // code when the hub stops for any other reason.
 async function supervise({ script, update, dataDir, readyMs = 30000, settleMs = 10000 }) {
   let child = null;
+  let failed = process.env.IDT_FAILED_VERSION; // also told to the child, in case the note cannot be written
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
     process.on(signal, () => {
       if (child) child.kill();
@@ -270,7 +297,7 @@ async function supervise({ script, update, dataDir, readyMs = 30000, settleMs = 
     });
   for (;;) {
     let next = null;
-    child = spawn(process.execPath, [script], { stdio: ["inherit", "inherit", "inherit", "ipc"], env: { ...process.env, IDT_SUPERVISED: "1" } });
+    child = spawn(process.execPath, [script], { stdio: ["inherit", "inherit", "inherit", "ipc"], env: { ...process.env, IDT_SUPERVISED: "1", ...(failed && { IDT_FAILED_VERSION: failed }) } });
     const exited = new Promise((resolve) => {
       child.on("exit", (code) => resolve(code ?? 1));
       child.on("error", () => resolve(1));
@@ -294,6 +321,7 @@ async function supervise({ script, update, dataDir, readyMs = 30000, settleMs = 
         await exited;
         console.error(`[hub] version ${update.version} did not start, rolling back`);
         rollback(update);
+        failed = update.version;
         try {
           fs.writeFileSync(path.join(dataDir, "update-failed.txt"), update.version);
         } catch (err) {
