@@ -140,6 +140,9 @@ test("older or equal version, even under a newer tag", async () => {
     untouched(r);
     assert.match(r.text, /not newer/);
   }
+  const mistagged = await run("9.9.9", makeZip(release("1.1.0")));
+  untouched(mistagged);
+  assert.match(mistagged.text, /is tagged/);
   assert.ok(isNewer("1.10.0", "1.9.9"));
   assert.ok(!isNewer("2.0.0-beta", "1.0.0"));
 });
@@ -236,7 +239,7 @@ test("real hub updates itself and rolls back a broken release", { timeout: 90000
        return new Response(fs.readFileSync(at(url.endsWith(".sig") ? "fake.zip.sig" : "fake.zip")));
      };
      const every = global.setInterval;
-     global.setInterval = (fn, ms) => every(fn, Math.min(ms, 500));`
+     global.setInterval = (fn, ms) => every(fn, ms === 300000 ? 500 : ms); // the idle retry`
   );
 
   const port = 20000 + Math.floor(Math.random() * 20000);
@@ -275,7 +278,7 @@ test("real hub updates itself and rolls back a broken release", { timeout: 90000
     const { token } = await res.json();
     const ws = new WebSocket(`ws://${url}/ws/dashboard`);
     await new Promise((resolve, reject) => {
-      ws.onerror = reject;
+      ws.onerror = (e) => reject(new Error(`websocket: ${e.message || e.error}\n${log}`));
       ws.onopen = () => ws.send(JSON.stringify({ type: "auth", token }));
       ws.onmessage = (ev) => {
         const m = JSON.parse(ev.data);
@@ -283,7 +286,7 @@ test("real hub updates itself and rolls back a broken release", { timeout: 90000
         if (m.type === "state" && / is ready/.test(m.update.text)) resolve();
       };
     });
-    assert.ok(!/installed/.test(log.split("now running").pop()), "must not install while an admin is signed in");
+    assert.ok(!/installed/.test(log.split("now running").pop()), `must not install while an admin is signed in\n${log}`);
     ws.close();
   }
 

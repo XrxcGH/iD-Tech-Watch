@@ -201,6 +201,7 @@ function createUpdater({ root, dataDir, configPath, isEnabled, isIdle, restart, 
     }
     try {
       pending = verifyRelease(zip, signature, publicKey, current);
+      if (`v${pending.version}` !== release.tag_name) throw new Error(`the release is tagged ${release.tag_name} but holds ${pending.version}`);
     } catch (err) {
       pending = null;
       console.error(`[hub] update refused: ${err.message}`);
